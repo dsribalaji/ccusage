@@ -1,4 +1,4 @@
-use std::{path::Path, sync::LazyLock};
+use std::{io::Read, path::Path, sync::LazyLock};
 
 use ccusage_core::Diagnostics;
 use sqlite::{Connection, OpenFlags, State, Statement, Type};
@@ -24,12 +24,62 @@ fn setup_error(error: sqlite::Error) -> UnitError {
     UnitError::sqlite(SqliteStage::Setup, error.code)
 }
 
+// NOTE(2026-12-27, #2954): SQLite creates `-wal` and `-shm` files next to a WAL-mode
+// database even when the reader opens it read-only
+// (https://www.sqlite.org/wal.html#read_only_databases), which leaves side files in the
+// source directories a report merely reads, and read-only opens of WAL databases are
+// the only ones that do it. Opening through a `file:` URI with
+// `immutable=1` skips that side-effect machinery, but an `immutable` connection ignores
+// the WAL entirely, so it is only safe while no writer has pending WAL frames. Fall back
+// to the plain read-only open when the WAL holds frames, when the path carries bytes a
+// URI cannot hold unescaped, or when the URI open is refused.
+fn immutable_snapshot_uri(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if !text.bytes().all(is_uri_path_byte) {
+        return None;
+    }
+    if !is_wal_database(path)? {
+        return None;
+    }
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    match std::fs::metadata(std::path::Path::new(&wal)) {
+        Ok(metadata) if metadata.len() > 0 => None,
+        _ => Some(format!("file:{text}?immutable=1")),
+    }
+}
+
+fn is_uri_path_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_') || byte == b'-'
+}
+
+// SQLite records its journal mode in header bytes 18 and 19; both read 2 for a
+// database in WAL mode. `None` means the header could not be read, which keeps the
+// caller on the plain read-only open.
+fn is_wal_database(path: &Path) -> Option<bool> {
+    let mut header = [0u8; 20];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .ok()?;
+    Some(header[18] == 2 && header[19] == 2)
+}
+
 impl session::Reader for Connection {
     type Error = UnitError;
     type Path = Path;
 
     fn open_existing(path: &Path) -> Result<Self, UnitError> {
         LazyLock::force(&SQLITE_UTF8_ONLY);
+        let immutable = immutable_snapshot_uri(path).and_then(|uri| {
+            Self::open_with_flags(
+                std::path::Path::new(&uri),
+                OpenFlags::new().with_read_only().with_uri(),
+            )
+            .ok()
+        });
+        if let Some(immutable) = immutable {
+            return Ok(immutable);
+        }
         Self::open_with_flags(path, OpenFlags::new().with_read_only()).map_err(setup_error)
     }
 
@@ -526,5 +576,57 @@ mod tests {
             assert_eq!(read_count(statement, 3), 42);
             assert_eq!(read_count(statement, 4), 3);
         });
+    }
+    #[test]
+    fn read_only_open_leaves_a_checkpointed_wal_database_without_side_files() {
+        let fixture = ccusage_test_support::Fixture::new();
+        let path = fixture.path("static.db");
+        let writer = sqlite::open(&path).unwrap();
+        writer.execute("PRAGMA journal_mode=WAL").unwrap();
+        writer
+            .execute("CREATE TABLE records (value INTEGER); INSERT INTO records VALUES (7)")
+            .unwrap();
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        drop(writer);
+        let wal = path.with_file_name("static.db-wal");
+        assert!(!wal.exists());
+        let connection = super::open_read_only(&path).unwrap();
+        let mut statement = connection.prepare("SELECT value FROM records").unwrap();
+        statement.next().unwrap();
+        assert_eq!(statement.read::<i64, _>(0).unwrap(), 7);
+        assert!(!wal.exists());
+        assert!(!path.with_file_name("static.db-shm").exists());
+    }
+
+    #[test]
+    fn read_only_open_still_reads_committed_frames_from_an_active_wal() {
+        let fixture = ccusage_test_support::Fixture::new();
+        let path = fixture.path("active.db");
+        let writer = sqlite::open(&path).unwrap();
+        writer.execute("PRAGMA journal_mode=WAL").unwrap();
+        writer
+            .execute("CREATE TABLE records (value INTEGER); INSERT INTO records VALUES (7)")
+            .unwrap();
+        let wal = path.with_file_name("active.db-wal");
+        assert!(wal.metadata().map(|data| data.len() > 0).unwrap_or(false));
+        let connection = super::open_read_only(&path).unwrap();
+        let mut statement = connection.prepare("SELECT value FROM records").unwrap();
+        statement.next().unwrap();
+        assert_eq!(statement.read::<i64, _>(0).unwrap(), 7);
+        drop(statement);
+    }
+
+    #[test]
+    fn read_only_open_falls_back_when_the_path_needs_uri_escaping() {
+        let fixture = ccusage_test_support::Fixture::new();
+        let path = fixture.path("data base.db");
+        sqlite::open(&path)
+            .unwrap()
+            .execute("CREATE TABLE records (value INTEGER); INSERT INTO records VALUES (3)")
+            .unwrap();
+        let connection = super::open_read_only(&path).unwrap();
+        let mut statement = connection.prepare("SELECT value FROM records").unwrap();
+        statement.next().unwrap();
+        assert_eq!(statement.read::<i64, _>(0).unwrap(), 3);
     }
 }
